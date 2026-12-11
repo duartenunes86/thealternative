@@ -23,7 +23,8 @@ import {
   arrayUnion,
   arrayRemove,
   increment,
-  serverTimestamp
+  serverTimestamp,
+  addDoc
 } from 'firebase/firestore';
 import type { RulesTestEnvironment } from '@firebase/rules-unit-testing';
 
@@ -216,5 +217,107 @@ describe('likes, retweets and replies on someone else’s tweet', () => {
 
   test('owner can still edit their own tweet', async () => {
     await assertSucceeds(updateDoc(doc(as(B), 'tweets', T), { userLikes: [] }));
+  });
+});
+
+describe('groups', () => {
+  const G = 'g1';
+  const newGroup = (privacy: 'public' | 'private', by = A) => ({
+    name: 'Gardeners',
+    description: 'We grow things',
+    privacy,
+    createdBy: by,
+    admins: [by],
+    members: [by],
+    createdAt: serverTimestamp(),
+    updatedAt: null
+  });
+
+  async function makeGroup(privacy: 'public' | 'private', members = [A], admins = [A]): Promise<void> {
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, 'groups', G), {
+        name: 'Gardeners',
+        description: '',
+        privacy,
+        createdBy: A,
+        admins,
+        members,
+        createdAt: new Date(),
+        updatedAt: null
+      });
+      await setDoc(doc(db, 'groups', G, 'posts', 'p1'), {
+        text: 'hello', images: null, createdBy: A, likes: [], comments: 0, createdAt: new Date()
+      });
+    });
+  }
+
+  const post = (by: string) => ({
+    text: 'hi all', images: null, createdBy: by, likes: [], comments: 0, createdAt: serverTimestamp()
+  });
+
+  test('anyone signed in can create a group as its only admin', async () => {
+    await assertSucceeds(setDoc(doc(as(A), 'groups', G), newGroup('public')));
+    await assertFails(setDoc(doc(as(A), 'groups', 'g2'), { ...newGroup('public'), admins: [A, B], members: [A, B] }));
+    await assertFails(setDoc(doc(as(A), 'groups', 'g3'), newGroup('public', B)));
+    await assertFails(setDoc(doc(as(A), 'groups', 'g4'), { ...newGroup('public'), name: '' }));
+  });
+
+  test('public group: join yourself only, then post, like and comment', async () => {
+    await makeGroup('public');
+    await assertFails(updateDoc(doc(as(B), 'groups', G), { members: arrayUnion(C) }));
+    await assertFails(addDoc(collection(as(B), 'groups', G, 'posts'), post(B)));
+    await assertSucceeds(updateDoc(doc(as(B), 'groups', G), { members: arrayUnion(B) }));
+    await assertSucceeds(addDoc(collection(as(B), 'groups', G, 'posts'), post(B)));
+    await assertFails(addDoc(collection(as(B), 'groups', G, 'posts'), post(A)));
+    await assertSucceeds(updateDoc(doc(as(B), 'groups', G, 'posts', 'p1'), { likes: arrayUnion(B) }));
+    await assertFails(updateDoc(doc(as(B), 'groups', G, 'posts', 'p1'), { likes: arrayUnion(C) }));
+    await assertFails(updateDoc(doc(as(B), 'groups', G, 'posts', 'p1'), { text: 'changed' }));
+    const db = as(B);
+    const batch = writeBatch(db);
+    batch.set(doc(collection(db, 'groups', G, 'posts', 'p1', 'comments')), { text: 'nice', createdBy: B, createdAt: serverTimestamp() });
+    batch.update(doc(db, 'groups', G, 'posts', 'p1'), { comments: increment(1) });
+    await assertSucceeds(batch.commit());
+    // outsiders can read a public group but not write
+    await assertSucceeds(getDocs(collection(as(C), 'groups', G, 'posts')));
+    await assertFails(updateDoc(doc(as(C), 'groups', G, 'posts', 'p1'), { likes: arrayUnion(C) }));
+  });
+
+  test('private group: outsiders cannot read posts or join, but can ask', async () => {
+    await makeGroup('private');
+    await assertSucceeds(getDoc(doc(as(B), 'groups', G)));
+    await assertFails(getDocs(collection(as(B), 'groups', G, 'posts')));
+    await assertFails(updateDoc(doc(as(B), 'groups', G), { members: arrayUnion(B) }));
+    await assertFails(setDoc(doc(as(B), 'groups', G, 'requests', C), { createdAt: serverTimestamp() }));
+    await assertSucceeds(setDoc(doc(as(B), 'groups', G, 'requests', B), { createdAt: serverTimestamp() }));
+    await assertFails(getDocs(collection(as(C), 'groups', G, 'requests')));
+    // the admin lets them in
+    const db = as(A);
+    await assertSucceeds(getDocs(collection(db, 'groups', G, 'requests')));
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'groups', G), { members: arrayUnion(B) });
+    batch.delete(doc(db, 'groups', G, 'requests', B));
+    await assertSucceeds(batch.commit());
+    await assertSucceeds(getDocs(collection(as(B), 'groups', G, 'posts')));
+  });
+
+  test('members leave themselves only; the last admin cannot leave', async () => {
+    await makeGroup('public', [A, B, C]);
+    await assertFails(updateDoc(doc(as(B), 'groups', G), { members: arrayRemove(C) }));
+    await assertSucceeds(updateDoc(doc(as(B), 'groups', G), { members: arrayRemove(B), admins: arrayRemove(B) }));
+    await assertFails(updateDoc(doc(as(A), 'groups', G), { members: arrayRemove(A), admins: arrayRemove(A) }));
+  });
+
+  test('only admins edit, manage members and delete', async () => {
+    await makeGroup('public', [A, B, C]);
+    await assertFails(updateDoc(doc(as(B), 'groups', G), { name: 'Mine now' }));
+    await assertFails(updateDoc(doc(as(B), 'groups', G), { admins: arrayUnion(B) }));
+    await assertFails(deleteDoc(doc(as(B), 'groups', G)));
+    await assertSucceeds(updateDoc(doc(as(A), 'groups', G), { name: 'Garden club', privacy: 'private' }));
+    await assertSucceeds(updateDoc(doc(as(A), 'groups', G), { admins: arrayUnion(B) }));
+    await assertSucceeds(updateDoc(doc(as(B), 'groups', G), { members: arrayRemove(C) }));
+    await assertFails(updateDoc(doc(as(A), 'groups', G), { admins: arrayUnion('stranger') }));
+    await assertSucceeds(deleteDoc(doc(as(B), 'groups', G, 'posts', 'p1')));
+    await assertSucceeds(deleteDoc(doc(as(A), 'groups', G)));
   });
 });

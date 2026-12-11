@@ -70,9 +70,9 @@ export default function Conversation(): JSX.Element {
     disabled: !otherId
   });
 
-  const { data: messages, loading } = useCollection(
+  const { data: messages } = useCollection(
     query(conversationMessagesCollection(id || '-'), orderBy('createdAt', 'asc'), limitToLast(300)),
-    { allowNull: true, disabled: !ready, preserve: true }
+    { disabled: !ready, preserve: true }
   );
 
   const unreadForMe = conversation?.unread?.[me] ?? 0;
@@ -164,7 +164,7 @@ export default function Conversation(): JSX.Element {
         </Button>
       </MainHeader>
       <section className='flex flex-1 flex-col gap-1 px-4 py-4'>
-        {(!ready || (loading && !messages)) && <Loading className='mt-5' />}
+        {(!ready || !messages) && <Loading className='mt-5' />}
         {ready && messages && !messages.length && (
           <p className='mt-10 text-center text-light-secondary dark:text-dark-secondary'>
             Say hello to {other?.name ?? 'them'}. Messages here are only visible to the two of you.

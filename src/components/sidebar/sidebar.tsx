@@ -50,6 +50,12 @@ const navLinks: Readonly<NavLink[]> = [
     iconName: 'EnvelopeIcon'
   },
   {
+    href: '/groups',
+    linkName: 'Groups',
+    iconName: 'RectangleGroupIcon',
+    canBeHidden: true
+  },
+  {
     href: '/bookmarks',
     linkName: 'Bookmarks',
     iconName: 'BookmarkIcon',

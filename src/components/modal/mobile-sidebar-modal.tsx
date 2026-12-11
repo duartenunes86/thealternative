@@ -34,6 +34,11 @@ const topNavLinks: Readonly<MobileNavLink[]> = [
     iconName: 'BellIcon'
   },
   {
+    href: '/groups',
+    linkName: 'Groups',
+    iconName: 'RectangleGroupIcon'
+  },
+  {
     href: '/people',
     linkName: 'The Alternative Circle',
     iconName: 'UserGroupIcon'

@@ -5,12 +5,23 @@ import { bookmarkConverter } from '@lib/types/bookmark';
 import { statsConverter } from '@lib/types/stats';
 import { notificationConverter } from '@lib/types/notification';
 import { conversationConverter, messageConverter } from '@lib/types/message';
+import {
+  groupConverter,
+  groupPostConverter,
+  groupCommentConverter,
+  groupRequestConverter
+} from '@lib/types/group';
 import { db } from './app';
 import type { CollectionReference } from 'firebase/firestore';
 import type { Bookmark } from '@lib/types/bookmark';
 import type { Stats } from '@lib/types/stats';
 import type { Notification } from '@lib/types/notification';
 import type { Message } from '@lib/types/message';
+import type {
+  GroupPost,
+  GroupComment,
+  GroupRequest
+} from '@lib/types/group';
 
 export const usersCollection = collection(db, 'users').withConverter(
   userConverter
@@ -57,3 +68,33 @@ export function conversationMessagesCollection(
   );
 }
 
+
+export const groupsCollection = collection(db, 'groups').withConverter(
+  groupConverter
+);
+
+export function groupPostsCollection(
+  groupId: string
+): CollectionReference<GroupPost> {
+  return collection(db, `groups/${groupId}/posts`).withConverter(
+    groupPostConverter
+  );
+}
+
+export function groupCommentsCollection(
+  groupId: string,
+  postId: string
+): CollectionReference<GroupComment> {
+  return collection(
+    db,
+    `groups/${groupId}/posts/${postId}/comments`
+  ).withConverter(groupCommentConverter);
+}
+
+export function groupRequestsCollection(
+  groupId: string
+): CollectionReference<GroupRequest> {
+  return collection(db, `groups/${groupId}/requests`).withConverter(
+    groupRequestConverter
+  );
+}
