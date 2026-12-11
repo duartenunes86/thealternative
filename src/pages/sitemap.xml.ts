@@ -5,6 +5,7 @@ const siteURL = process.env.NEXT_PUBLIC_URL ?? 'https://thealternative.social';
 /** Sitemaps cap at 50,000 URLs; stay well under and stay fast. */
 const MAX_PROFILES = 2000;
 const MAX_POSTS = 5000;
+const MAX_GROUPS = 2000;
 
 function escapeXml(value: string): string {
   return value
@@ -51,7 +52,8 @@ export const getServerSideProps: GetServerSideProps = async ({ res }) => {
   const entries: Entry[] = [
     { loc: `${siteURL}/`, priority: '1.0' },
     { loc: `${siteURL}/trends`, priority: '0.5' },
-    { loc: `${siteURL}/people`, priority: '0.5' }
+    { loc: `${siteURL}/people`, priority: '0.5' },
+    { loc: `${siteURL}/groups`, priority: '0.6' }
   ];
 
   try {
@@ -100,6 +102,28 @@ export const getServerSideProps: GetServerSideProps = async ({ res }) => {
           loc: `${siteURL}/tweet/${doc.id}`,
           lastmod: createdAt?.toDate?.().toISOString().slice(0, 10),
           priority: '0.6'
+        });
+      });
+
+      // public groups only — private ones show nothing to a crawler
+      const groups = await db
+        .collection('groups')
+        .where('privacy', '==', 'public')
+        .limit(MAX_GROUPS)
+        .get();
+
+      groups.docs.forEach((doc) => {
+        const { createdAt, updatedAt } = doc.data() as {
+          createdAt?: { toDate?: () => Date };
+          updatedAt?: { toDate?: () => Date } | null;
+        };
+        entries.push({
+          loc: `${siteURL}/groups/${doc.id}`,
+          lastmod: (updatedAt ?? createdAt)
+            ?.toDate?.()
+            .toISOString()
+            .slice(0, 10),
+          priority: '0.7'
         });
       });
     }

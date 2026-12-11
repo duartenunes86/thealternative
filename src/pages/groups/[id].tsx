@@ -27,7 +27,7 @@ import {
   deleteGroup
 } from '@lib/firebase/groups';
 import { isGroupAdmin, isGroupMember } from '@lib/types/group';
-import { HomeLayout, ProtectedLayout } from '@components/layout/common-layout';
+import { HomeLayout, PublicLayout } from '@components/layout/common-layout';
 import { MainLayout } from '@components/layout/main-layout';
 import { SEO } from '@components/common/seo';
 import { MainHeader } from '@components/home/main-header';
@@ -42,10 +42,185 @@ import { HeroIcon } from '@components/ui/hero-icon';
 import { Loading } from '@components/ui/loading';
 import type { ReactElement, ReactNode } from 'react';
 import type { User } from '@lib/types/user';
+import type { GetServerSideProps } from 'next';
+
+type PreviewPost = {
+  id: string;
+  text: string;
+  image: string | null;
+  authorName: string;
+  authorUsername: string;
+  createdAt: string | null;
+};
+
+type GroupPreview = {
+  name: string;
+  description: string;
+  privacy: 'public' | 'private';
+  memberCount: number;
+  /** only for public groups — private posts never leave the server */
+  posts: PreviewPost[];
+};
+
+/**
+ * Rendered on the server so search engines, link previews and logged-out
+ * visitors see the group straight away instead of an empty spinner.
+ */
+export const getServerSideProps: GetServerSideProps<{
+  preview: GroupPreview | null;
+}> = async ({ params, res }) => {
+  res.setHeader(
+    'Cache-Control',
+    'public, s-maxage=300, stale-while-revalidate=600'
+  );
+
+  const id = typeof params?.id === 'string' ? params.id : null;
+  if (!id) return { props: { preview: null } };
+
+  try {
+    const { adminDb, isAdminConfigured } = await import('@lib/firebase/admin');
+    if (!isAdminConfigured()) return { props: { preview: null } };
+
+    const db = adminDb();
+    const snapshot = await db.doc(`groups/${id}`).get();
+    if (!snapshot.exists) return { props: { preview: null } };
+
+    const data = snapshot.data() as {
+      name?: string;
+      description?: string;
+      privacy?: 'public' | 'private';
+      members?: string[];
+    };
+    const privacy = data.privacy === 'public' ? 'public' : 'private';
+
+    let posts: PreviewPost[] = [];
+
+    if (privacy === 'public') {
+      const postDocs = await db
+        .collection(`groups/${id}/posts`)
+        .orderBy('createdAt', 'desc')
+        .limit(20)
+        .get();
+
+      const authorIds = Array.from(
+        new Set(
+          postDocs.docs.map(
+            (d) => (d.data() as { createdBy?: string }).createdBy ?? ''
+          )
+        )
+      ).filter(Boolean);
+
+      const authors = new Map<string, { name?: string; username?: string }>();
+      if (authorIds.length)
+        (
+          await db.getAll(
+            ...authorIds.map((uid: string) => db.doc(`users/${uid}`))
+          )
+        ).forEach((u) =>
+          authors.set(
+            u.id,
+            (u.data() ?? {}) as { name?: string; username?: string }
+          )
+        );
+
+      posts = postDocs.docs.map((d) => {
+        const post = d.data() as {
+          text?: string;
+          images?: { src: string }[] | null;
+          createdBy?: string;
+          createdAt?: { toDate?: () => Date };
+        };
+        const author = authors.get(post.createdBy ?? '');
+        return {
+          id: d.id,
+          text: post.text ?? '',
+          image: post.images?.[0]?.src ?? null,
+          authorName: author?.name ?? 'Someone',
+          authorUsername: author?.username ?? '',
+          createdAt: post.createdAt?.toDate?.().toISOString() ?? null
+        };
+      });
+    }
+
+    return {
+      props: {
+        preview: {
+          name: data.name ?? 'Group',
+          description: data.description ?? '',
+          privacy,
+          memberCount: data.members?.length ?? 0,
+          posts
+        }
+      }
+    };
+  } catch {
+    // never let a metadata lookup take the page down
+    return { props: { preview: null } };
+  }
+};
+
+/** What crawlers and first paint see before the live Firestore data arrives. */
+function GroupPreviewView({ preview }: { preview: GroupPreview }): JSX.Element {
+  return (
+    <>
+      <section className='flex flex-col gap-3 border-b border-light-border px-4 py-4 dark:border-dark-border'>
+        <div className='flex items-start gap-4'>
+          <GroupBadge name={preview.name} size='lg' />
+          <div className='min-w-0 flex-1'>
+            <h1 className='break-words text-2xl font-extrabold'>
+              {preview.name}
+            </h1>
+            <p className='text-light-secondary dark:text-dark-secondary'>
+              {preview.privacy === 'private' ? 'Private' : 'Public'} group ·{' '}
+              {preview.memberCount}{' '}
+              {preview.memberCount === 1 ? 'member' : 'members'}
+            </p>
+          </div>
+        </div>
+        {preview.description && (
+          <p className='whitespace-pre-wrap break-words'>
+            {preview.description}
+          </p>
+        )}
+      </section>
+      {preview.posts.map((post) => (
+        <article
+          key={post.id}
+          className='border-b border-light-border px-4 py-3 dark:border-dark-border'
+        >
+          <p className='font-bold'>
+            {post.authorUsername ? (
+              <Link href={`/user/${post.authorUsername}`}>
+                <a className='hover:underline'>{post.authorName}</a>
+              </Link>
+            ) : (
+              post.authorName
+            )}
+          </p>
+          {post.text && (
+            <p className='whitespace-pre-wrap break-words'>{post.text}</p>
+          )}
+          {post.image && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              className='mt-2 max-h-96 w-full rounded-xl border border-light-border object-cover dark:border-dark-border'
+              src={post.image}
+              alt=''
+            />
+          )}
+        </article>
+      ))}
+    </>
+  );
+}
 
 type Tab = 'posts' | 'members' | 'requests';
 
-export default function GroupPage(): JSX.Element {
+export default function GroupPage({
+  preview
+}: {
+  preview: GroupPreview | null;
+}): JSX.Element {
   const { user, isAdmin: isSiteAdmin } = useAuth();
   const router = useRouter();
   const me = user?.id ?? '';
@@ -55,40 +230,66 @@ export default function GroupPage(): JSX.Element {
   const [busy, setBusy] = useState(false);
   const edit = useModal();
 
-  const { data: group, loading } = useDocument(doc(groupsCollection, id || '-'), {
-    allowNull: true,
-    disabled: !id
-  });
+  const { data: group, loading } = useDocument(
+    doc(groupsCollection, id || '-'),
+    {
+      allowNull: true,
+      disabled: !id
+    }
+  );
 
   const member = isGroupMember(group, me);
   const admin = isGroupAdmin(group, me) || isSiteAdmin;
-  const canSee = !!group && (group.privacy === 'public' || member || isSiteAdmin);
+  const canSee =
+    !!group && (group.privacy === 'public' || member || isSiteAdmin);
 
   const { data: posts, loading: loadingPosts } = useCollection(
-    query(groupPostsCollection(id || '-'), orderBy('createdAt', 'desc'), limit(100)),
+    query(
+      groupPostsCollection(id || '-'),
+      orderBy('createdAt', 'desc'),
+      limit(100)
+    ),
     { includeUser: true, allowNull: true, disabled: !canSee, preserve: true }
   );
 
-  const { data: myRequest } = useDocument(doc(groupRequestsCollection(id || '-'), me || '-'), {
-    allowNull: true,
-    disabled: !group || group.privacy !== 'private' || member || !me
-  });
+  const { data: myRequest } = useDocument(
+    doc(groupRequestsCollection(id || '-'), me || '-'),
+    {
+      allowNull: true,
+      disabled: !group || group.privacy !== 'private' || member || !me
+    }
+  );
 
   const { data: requests } = useCollection(groupRequestsCollection(id || '-'), {
     allowNull: true,
     disabled: !group || !admin
   });
 
-  const { data: memberUsers } = useArrayDocument(group?.members ?? [], usersCollection, {
-    disabled: !group || tab !== 'members'
-  });
+  const { data: memberUsers } = useArrayDocument(
+    group?.members ?? [],
+    usersCollection,
+    {
+      disabled: !group || tab !== 'members'
+    }
+  );
 
-  const requestIds = useMemo(() => (requests ?? []).map((r) => r.id), [requests]);
+  const requestIds = useMemo(
+    () => (requests ?? []).map((r) => r.id),
+    [requests]
+  );
   const { data: requestUsers } = useArrayDocument(requestIds, usersCollection, {
     disabled: !requestIds.length || tab !== 'requests'
   });
 
-  const run = async (action: () => Promise<void>, done?: string): Promise<void> => {
+  const run = async (
+    action: () => Promise<void>,
+    done?: string
+  ): Promise<void> => {
+    if (!me) {
+      toast('Sign in to take part in this group');
+      void router.push('/');
+      return;
+    }
     if (busy) return;
     setBusy(true);
     try {
@@ -101,7 +302,8 @@ export default function GroupPage(): JSX.Element {
     }
   };
 
-  const soleAdmin = !!group && group.admins.length === 1 && group.admins[0] === me;
+  const soleAdmin =
+    !!group && group.admins.length === 1 && group.admins[0] === me;
 
   const handleLeave = (): void => {
     if (soleAdmin && group.members.length > 1) {
@@ -117,24 +319,58 @@ export default function GroupPage(): JSX.Element {
   };
 
   const handleDelete = (): void => {
-    if (!window.confirm(`Delete “${group?.name ?? 'this group'}” and all its posts? This can’t be undone.`)) return;
+    if (
+      !window.confirm(
+        `Delete “${
+          group?.name ?? 'this group'
+        }” and all its posts? This can’t be undone.`
+      )
+    )
+      return;
     void run(async () => {
       await deleteGroup(id);
       void router.push('/groups');
     }, 'Group deleted');
   };
 
+  const previewSEO = preview && (
+    <SEO
+      title={`${preview.name} / The Alternative`}
+      description={
+        preview.description ||
+        `${preview.name} — a ${preview.privacy} group on The Alternative with ${
+          preview.memberCount
+        } ${preview.memberCount === 1 ? 'member' : 'members'}.`
+      }
+      image={preview.posts.find((p) => p.image)?.image ?? undefined}
+    />
+  );
+
   if (loading)
     return (
       <MainContainer>
-        <Loading className='mt-5' />
+        {previewSEO}
+        <MainHeader
+          useActionButton
+          title={preview?.name ?? 'Groups'}
+          action={(): void => void router.push('/groups')}
+        />
+        {preview ? (
+          <GroupPreviewView preview={preview} />
+        ) : (
+          <Loading className='mt-5' />
+        )}
       </MainContainer>
     );
 
   if (!group)
     return (
       <MainContainer>
-        <MainHeader useActionButton title='Groups' action={(): void => void router.push('/groups')} />
+        <MainHeader
+          useActionButton
+          title='Groups'
+          action={(): void => void router.push('/groups')}
+        />
         <div className='p-8 text-center'>
           <p className='text-3xl font-bold'>This group doesn’t exist</p>
           <Link href='/groups'>
@@ -150,13 +386,18 @@ export default function GroupPage(): JSX.Element {
     { key: 'posts', label: 'Discussion' },
     { key: 'members', label: `Members (${count})` },
     ...(admin && group.privacy === 'private'
-      ? [{ key: 'requests' as Tab, label: `Requests${requests?.length ? ` (${requests.length})` : ''}` }]
+      ? [
+          {
+            key: 'requests' as Tab,
+            label: `Requests${requests?.length ? ` (${requests.length})` : ''}`
+          }
+        ]
       : [])
   ];
 
   return (
     <MainContainer>
-      <SEO title={`${group.name} / The Alternative`} />
+      {previewSEO ?? <SEO title={`${group.name} / The Alternative`} />}
       <MainHeader
         useActionButton
         title={group.name}
@@ -166,7 +407,11 @@ export default function GroupPage(): JSX.Element {
         open={edit.open}
         title='Edit group'
         submitLabel='Save'
-        initial={{ name: group.name, description: group.description, privacy: group.privacy }}
+        initial={{
+          name: group.name,
+          description: group.description,
+          privacy: group.privacy
+        }}
         closeModal={edit.closeModal}
         onSubmit={async (data): Promise<void> => {
           await updateGroup(id, data);
@@ -177,20 +422,35 @@ export default function GroupPage(): JSX.Element {
         <div className='flex items-start gap-4'>
           <GroupBadge name={group.name} size='lg' />
           <div className='min-w-0 flex-1'>
-            <h2 className='break-words text-2xl font-extrabold'>{group.name}</h2>
+            <h2 className='break-words text-2xl font-extrabold'>
+              {group.name}
+            </h2>
             <p className='flex items-center gap-1 text-light-secondary dark:text-dark-secondary'>
               <HeroIcon
                 className='h-4 w-4'
-                iconName={group.privacy === 'private' ? 'LockClosedIcon' : 'GlobeAltIcon'}
+                iconName={
+                  group.privacy === 'private'
+                    ? 'LockClosedIcon'
+                    : 'GlobeAltIcon'
+                }
               />
-              {group.privacy === 'private' ? 'Private' : 'Public'} group · {count}{' '}
-              {count === 1 ? 'member' : 'members'}
+              {group.privacy === 'private' ? 'Private' : 'Public'} group ·{' '}
+              {count} {count === 1 ? 'member' : 'members'}
             </p>
           </div>
         </div>
-        {group.description && <p className='whitespace-pre-wrap break-words'>{group.description}</p>}
+        {group.description && (
+          <p className='whitespace-pre-wrap break-words'>{group.description}</p>
+        )}
         <div className='flex flex-wrap gap-2'>
-          {member ? (
+          {!me ? (
+            <Button
+              className='bg-main-accent px-4 py-1.5 font-bold text-white hover:brightness-90'
+              onClick={(): void => void router.push('/')}
+            >
+              Sign in to join
+            </Button>
+          ) : member ? (
             <Button
               className='border border-light-line-reply px-4 py-1.5 font-bold hover:bg-light-primary/10
                          dark:border-light-secondary dark:hover:bg-dark-primary/10'
@@ -202,7 +462,9 @@ export default function GroupPage(): JSX.Element {
           ) : group.privacy === 'public' ? (
             <Button
               className='bg-main-accent px-4 py-1.5 font-bold text-white hover:brightness-90'
-              onClick={(): void => void run(() => joinGroup(id, me), 'Welcome to the group!')}
+              onClick={(): void =>
+                void run(() => joinGroup(id, me), 'Welcome to the group!')
+              }
               loading={busy}
             >
               Join group
@@ -211,7 +473,9 @@ export default function GroupPage(): JSX.Element {
             <Button
               className='border border-light-line-reply px-4 py-1.5 font-bold hover:bg-light-primary/10
                          dark:border-light-secondary dark:hover:bg-dark-primary/10'
-              onClick={(): void => void run(() => cancelRequest(id, me), 'Request cancelled')}
+              onClick={(): void =>
+                void run(() => cancelRequest(id, me), 'Request cancelled')
+              }
               loading={busy}
             >
               Requested · Cancel
@@ -220,7 +484,10 @@ export default function GroupPage(): JSX.Element {
             <Button
               className='bg-main-accent px-4 py-1.5 font-bold text-white hover:brightness-90'
               onClick={(): void =>
-                void run(() => requestToJoin(id, me), 'Request sent. An admin will let you in.')
+                void run(
+                  () => requestToJoin(id, me),
+                  'Request sent. An admin will let you in.'
+                )
               }
               loading={busy}
             >
@@ -280,11 +547,19 @@ export default function GroupPage(): JSX.Element {
               <Loading className='mt-5' />
             ) : !posts?.length ? (
               <p className='p-8 text-center text-light-secondary dark:text-dark-secondary'>
-                {member ? 'No posts yet. Start the conversation!' : 'No posts yet. Join to start the conversation.'}
+                {member
+                  ? 'No posts yet. Start the conversation!'
+                  : 'No posts yet. Join to start the conversation.'}
               </p>
             ) : (
               posts.map((post) => (
-                <GroupPost key={post.id} groupId={id} post={post} isMember={member} isAdmin={admin} />
+                <GroupPost
+                  key={post.id}
+                  groupId={id}
+                  post={post}
+                  isMember={member}
+                  isAdmin={admin}
+                />
               ))
             )}
           </>
@@ -302,7 +577,9 @@ export default function GroupPage(): JSX.Element {
               makeAdmin ? 'They are now an admin' : 'Admin removed'
             )
           }
-          onRemove={(uid): void => void run(() => removeMember(id, uid), 'Removed from the group')}
+          onRemove={(uid): void =>
+            void run(() => removeMember(id, uid), 'Removed from the group')
+          }
         />
       )}
 
@@ -314,8 +591,15 @@ export default function GroupPage(): JSX.Element {
             </p>
           ) : (
             (requestUsers ?? []).map((person) => (
-              <div key={person.id} className='flex items-center gap-3 px-4 py-3'>
-                <UserAvatar src={person.photoURL} alt={person.name} username={person.username} />
+              <div
+                key={person.id}
+                className='flex items-center gap-3 px-4 py-3'
+              >
+                <UserAvatar
+                  src={person.photoURL}
+                  alt={person.name}
+                  username={person.username}
+                />
                 <div className='min-w-0 flex-1'>
                   <p className='truncate font-bold'>{person.name}</p>
                   <p className='truncate text-sm text-light-secondary dark:text-dark-secondary'>
@@ -324,14 +608,18 @@ export default function GroupPage(): JSX.Element {
                 </div>
                 <Button
                   className='bg-main-accent px-3 py-1 text-sm font-bold text-white hover:brightness-90'
-                  onClick={(): void => void run(() => approveRequest(id, person.id), 'Approved')}
+                  onClick={(): void =>
+                    void run(() => approveRequest(id, person.id), 'Approved')
+                  }
                 >
                   Approve
                 </Button>
                 <Button
                   className='border border-light-line-reply px-3 py-1 text-sm font-bold hover:bg-light-primary/10
                              dark:border-light-secondary'
-                  onClick={(): void => void run(() => cancelRequest(id, person.id), 'Declined')}
+                  onClick={(): void =>
+                    void run(() => cancelRequest(id, person.id), 'Declined')
+                  }
                 >
                   Decline
                 </Button>
@@ -362,7 +650,8 @@ function MemberList({
   if (!users) return <Loading className='mt-5' />;
 
   const sorted = [...users].sort(
-    (a, b) => Number(groupAdmins.includes(b.id)) - Number(groupAdmins.includes(a.id))
+    (a, b) =>
+      Number(groupAdmins.includes(b.id)) - Number(groupAdmins.includes(a.id))
   );
 
   return (
@@ -371,10 +660,16 @@ function MemberList({
         const personIsAdmin = groupAdmins.includes(person.id);
         return (
           <div key={person.id} className='flex items-center gap-3 px-4 py-3'>
-            <UserAvatar src={person.photoURL} alt={person.name} username={person.username} />
+            <UserAvatar
+              src={person.photoURL}
+              alt={person.name}
+              username={person.username}
+            />
             <div className='min-w-0 flex-1'>
               <Link href={`/user/${person.username}`}>
-                <a className='block truncate font-bold hover:underline'>{person.name}</a>
+                <a className='block truncate font-bold hover:underline'>
+                  {person.name}
+                </a>
               </Link>
               <p className='truncate text-sm text-light-secondary dark:text-dark-secondary'>
                 @{person.username}
@@ -406,9 +701,9 @@ function MemberList({
 }
 
 GroupPage.getLayout = (page: ReactElement): ReactNode => (
-  <ProtectedLayout>
+  <PublicLayout>
     <MainLayout>
       <HomeLayout>{page}</HomeLayout>
     </MainLayout>
-  </ProtectedLayout>
+  </PublicLayout>
 );
