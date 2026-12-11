@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { useModal } from '@lib/hooks/useModal';
 import { useAuth } from '@lib/context/auth-context';
 import { useConversations } from '@lib/hooks/useConversations';
 import { useArrayDocument } from '@lib/hooks/useArrayDocument';
@@ -10,6 +11,8 @@ import { SEO } from '@components/common/seo';
 import { MainHeader } from '@components/home/main-header';
 import { MainContainer } from '@components/home/main-container';
 import { ConversationRow } from '@components/message/conversation-row';
+import { NewMessageModal } from '@components/message/new-message-modal';
+import { Button } from '@components/ui/button';
 import { StatsEmpty } from '@components/tweet/stats-empty';
 import { Loading } from '@components/ui/loading';
 import type { ReactElement, ReactNode } from 'react';
@@ -20,6 +23,7 @@ export default function Messages(): JSX.Element {
   const userId = user?.id ?? null;
 
   const { conversations, loading } = useConversations(userId);
+  const { open, openModal, closeModal } = useModal();
 
   const otherIds = useMemo(
     () => Array.from(new Set((conversations ?? []).map((c) => otherParticipant(c, userId ?? '')))),
@@ -41,14 +45,22 @@ export default function Messages(): JSX.Element {
   return (
     <MainContainer>
       <SEO title='Messages / The Alternative' />
-      <MainHeader useMobileSidebar title='Messages' />
+      <MainHeader useMobileSidebar title='Messages' className='flex items-center justify-between gap-6'>
+        <Button
+          className='bg-main-accent px-4 py-1.5 font-bold text-white hover:brightness-90'
+          onClick={openModal}
+        >
+          New message
+        </Button>
+      </MainHeader>
+      <NewMessageModal open={open} closeModal={closeModal} />
       <section>
         {loading && !conversations ? (
           <Loading className='mt-5' />
         ) : !visible.length ? (
           <StatsEmpty
             title='No messages yet'
-            description='Open someone’s profile and press the envelope button to send them a message.'
+            description='Press “New message” to write to someone, or use the envelope button on their profile.'
           />
         ) : (
           visible.map((conversation) => (

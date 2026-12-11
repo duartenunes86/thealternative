@@ -139,6 +139,153 @@ service cloud.firestore {
       }
     }
 
+    // Facebook-style groups. Members and admins are arrays on the group doc,
+    // so membership checks need no extra reads. Public groups: anyone joins
+    // and anyone can read. Private groups: you ask, an admin lets you in, and
+    // only members read the posts.
+    function validGroupFields(data) {
+      return data.name is string
+             && data.name.size() > 0
+             && data.name.size() <= 80
+             && data.description is string
+             && data.description.size() <= 500
+             && data.privacy in ['public', 'private']
+             && data.members is list
+             && data.admins is list;
+    }
+
+    function groupKeys() {
+      return ['name', 'description', 'privacy', 'createdBy', 'admins', 'members', 'createdAt', 'updatedAt'];
+    }
+
+    function isGroupMember(g) {
+      return request.auth != null && request.auth.uid in g.members;
+    }
+
+    function isGroupAdmin(g) {
+      return request.auth != null && (request.auth.uid in g.admins || isAdmin());
+    }
+
+    function canSeeGroup(g) {
+      return g.privacy == 'public' || isGroupMember(g) || isAdmin();
+    }
+
+    function onlyMe() {
+      return [request.auth.uid].toSet();
+    }
+
+    match /groups/{groupId} {
+      function group() {
+        return get(/databases/$(database)/documents/groups/$(groupId)).data;
+      }
+
+      allow read: if true;
+
+      allow create: if request.auth != null
+                       && request.resource.data.keys().hasOnly(groupKeys())
+                       && validGroupFields(request.resource.data)
+                       && request.resource.data.createdBy == request.auth.uid
+                       && request.resource.data.admins == [request.auth.uid]
+                       && request.resource.data.members == [request.auth.uid]
+                       && request.resource.data.createdAt == request.time
+                       && request.resource.data.updatedAt == null;
+
+      allow update: if request.auth != null
+                       && request.resource.data.createdBy == resource.data.createdBy
+                       && request.resource.data.createdAt == resource.data.createdAt
+                       && (
+                         // admins manage the group; someone must stay admin and admins stay members
+                         (isGroupAdmin(resource.data)
+                            && request.resource.data.keys().hasOnly(groupKeys())
+                            && validGroupFields(request.resource.data)
+                            && request.resource.data.admins.size() > 0
+                            && request.resource.data.members.hasAll(request.resource.data.admins))
+                         // anyone can join a public group, adding only themselves
+                         || (resource.data.privacy == 'public'
+                            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members'])
+                            && request.resource.data.members.toSet().difference(resource.data.members.toSet()) == onlyMe()
+                            && resource.data.members.toSet().difference(request.resource.data.members.toSet()).size() == 0)
+                         // a member can leave, removing only themselves; an admin must remain
+                         || (isGroupMember(resource.data)
+                            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'admins'])
+                            && resource.data.members.toSet().difference(request.resource.data.members.toSet()) == onlyMe()
+                            && request.resource.data.members.toSet().difference(resource.data.members.toSet()).size() == 0
+                            && resource.data.admins.toSet().difference(request.resource.data.admins.toSet()).hasOnly([request.auth.uid])
+                            && request.resource.data.admins.toSet().difference(resource.data.admins.toSet()).size() == 0
+                            && request.resource.data.admins.size() > 0)
+                       );
+
+      allow delete: if isGroupAdmin(resource.data);
+
+      // requests to join a private group; the doc id is the person asking
+      match /requests/{userId} {
+        allow read: if request.auth != null
+                       && (request.auth.uid == userId || isGroupAdmin(group()));
+        allow create: if request.auth != null
+                         && request.auth.uid == userId
+                         && group().privacy == 'private'
+                         && !(userId in group().members)
+                         && request.resource.data.keys().hasOnly(['createdAt'])
+                         && request.resource.data.createdAt == request.time;
+        allow delete: if request.auth != null
+                         && (request.auth.uid == userId || isGroupAdmin(group()));
+      }
+
+      match /posts/{postId} {
+        allow read: if canSeeGroup(group());
+
+        allow create: if isGroupMember(group())
+                         && request.resource.data.keys().hasOnly(['text', 'images', 'createdBy', 'likes', 'comments', 'createdAt'])
+                         && request.resource.data.createdBy == request.auth.uid
+                         && request.resource.data.text is string
+                         && request.resource.data.text.size() <= 2000
+                         && (request.resource.data.images == null
+                               || (request.resource.data.images is list
+                                   && request.resource.data.images.size() > 0
+                                   && request.resource.data.images.size() <= 4))
+                         && (request.resource.data.text.size() > 0 || request.resource.data.images != null)
+                         && request.resource.data.likes == []
+                         && request.resource.data.comments == 0
+                         && request.resource.data.createdAt == request.time;
+
+        allow update: if request.auth != null
+                         && canSeeGroup(group())
+                         && (
+                           // like / unlike as yourself (members only)
+                           (isGroupMember(group())
+                              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+                              && request.resource.data.likes.toSet().difference(resource.data.likes.toSet())
+                                   .union(resource.data.likes.toSet().difference(request.resource.data.likes.toSet()))
+                                   .hasOnly([request.auth.uid]))
+                           // the comment counter moves by one
+                           || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['comments'])
+                              && (request.resource.data.comments == resource.data.comments + 1
+                                  || request.resource.data.comments == resource.data.comments - 1))
+                         );
+
+        allow delete: if request.auth != null
+                         && (resource.data.createdBy == request.auth.uid || isGroupAdmin(group()));
+
+        match /comments/{commentId} {
+          allow read: if canSeeGroup(group());
+
+          allow create: if isGroupMember(group())
+                           && request.resource.data.keys().hasOnly(['text', 'createdBy', 'createdAt'])
+                           && request.resource.data.createdBy == request.auth.uid
+                           && request.resource.data.text is string
+                           && request.resource.data.text.size() > 0
+                           && request.resource.data.text.size() <= 1000
+                           && request.resource.data.createdAt == request.time;
+
+          // the commenter, the post's author or a group admin
+          allow delete: if request.auth != null
+                           && (resource.data.createdBy == request.auth.uid
+                               || isGroupAdmin(group())
+                               || get(/databases/$(database)/documents/groups/$(groupId)/posts/$(postId)).data.createdBy == request.auth.uid);
+        }
+      }
+    }
+
     // Notifications live under the recipient, but are written by whoever
     // triggered them, so other signed-in users need a narrow create path.
     match /users/{userId}/notifications/{notificationId} {
