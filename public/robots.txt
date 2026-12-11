@@ -5,6 +5,7 @@ Allow: /user/
 Allow: /tweet/
 Allow: /trends
 Allow: /people
+Allow: /groups
 
 # Signed-in areas hold nothing useful to a crawler and some are per-user.
 Disallow: /home
