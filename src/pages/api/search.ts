@@ -1,4 +1,5 @@
 import { adminDb, isAdminConfigured } from '@lib/firebase/admin';
+import { memo } from '@lib/server/memo-cache';
 import type { NextApiRequest, NextApiResponse } from 'next';
 
 /**
@@ -9,6 +10,8 @@ import type { NextApiRequest, NextApiResponse } from 'next';
  */
 const MAX_POSTS_SCANNED = 1000;
 const MAX_RESULTS = 25;
+/** Each scan reads every user and up to MAX_POSTS_SCANNED posts, so share it between searches. */
+const SCAN_TTL_MS = 5 * 60 * 1000;
 
 export type SearchPerson = {
   id: string;
@@ -52,7 +55,7 @@ export default async function handler(
   const db = adminDb();
 
   try {
-    const usersSnapshot = await db.collection('users').get();
+    const usersSnapshot = await memo('search:users', SCAN_TTL_MS, () => db.collection('users').get());
 
     type UserRow = {
       name?: string;
@@ -99,11 +102,9 @@ export default async function handler(
       return aExact - bExact || a.username.localeCompare(b.username);
     });
 
-    const postsSnapshot = await db
-      .collection('tweets')
-      .orderBy('createdAt', 'desc')
-      .limit(MAX_POSTS_SCANNED)
-      .get();
+    const postsSnapshot = await memo('search:posts', SCAN_TTL_MS, () =>
+      db.collection('tweets').orderBy('createdAt', 'desc').limit(MAX_POSTS_SCANNED).get()
+    );
 
     const posts: SearchPost[] = [];
 
