@@ -1,5 +1,6 @@
 import { emailForUser } from '@lib/server/user-email';
 import { Timestamp } from 'firebase-admin/firestore';
+import type { DocumentSnapshot } from 'firebase-admin/firestore';
 import { adminAuth, adminDb, isAdminConfigured } from '@lib/firebase/admin';
 import { createMailer, emailConfigured, schedulerAuthorized, unsubscribeUrl } from '@lib/server/mail';
 import { buildActivityEmail } from '@lib/server/activity';
@@ -21,7 +22,12 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 const MIN_GAP_MS = 60 * 60 * 1000;
 const QUIET_MS = 10 * 60 * 1000;
 const MESSAGE_QUIET_MS = 30 * 60 * 1000;
-const LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * How far back to look. Each run reads only what changed in this window
+ * (two queries), never the whole user list: reading every user and querying
+ * each one every 20 minutes used up the free Firestore quota on its own.
+ */
+const LOOKBACK_MS = 48 * 60 * 60 * 1000;
 
 type Notif = { type: 'like' | 'reply' | 'follow'; fromUserId: string; tweetId: string | null; read: boolean; createdAt: Timestamp };
 type Conv = { participants: string[]; unread?: Record<string, number>; lastMessage?: { text: string; from: string } | null; updatedAt?: Timestamp };
@@ -46,9 +52,49 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   const db = adminDb();
   const auth = adminAuth();
 
-  const usersSnapshot = await db.collection('users').get();
+  const windowStart = Timestamp.fromMillis(now - LOOKBACK_MS);
+
+  // everything that could make an email, in two queries
+  const [recentNotifs, recentConvs] = await Promise.all([
+    db.collectionGroup('notifications').where('createdAt', '>', windowStart).get(),
+    db.collection('conversations').where('updatedAt', '>', windowStart).get()
+  ]);
+
+  const notifsByUser = new Map<string, Notif[]>();
+  recentNotifs.docs.forEach((d) => {
+    const owner = d.ref.parent.parent;
+    if (!owner || owner.parent.id !== 'users') return;
+    const list = notifsByUser.get(owner.id) ?? [];
+    list.push(d.data() as Notif);
+    notifsByUser.set(owner.id, list);
+  });
+
+  const convsByUser = new Map<string, (Conv & { id: string })[]>();
+  recentConvs.docs.forEach((d) => {
+    const conv = { id: d.id, ...(d.data() as Conv) };
+    (conv.participants ?? []).forEach((uid) => {
+      const list = convsByUser.get(uid) ?? [];
+      list.push(conv);
+      convsByUser.set(uid, list);
+    });
+  });
+
+  const candidates: string[] = Array.from(new Set(Array.from(notifsByUser.keys()).concat(Array.from(convsByUser.keys()))));
+
+  // only the people involved: recipients, plus whoever followed/liked/replied/wrote
+  const involved = new Set<string>(candidates);
+  notifsByUser.forEach((list) => list.forEach((n) => n.fromUserId && involved.add(n.fromUserId)));
   const usersById = new Map<string, Record<string, unknown>>();
-  usersSnapshot.docs.forEach((doc) => usersById.set(doc.id, doc.data()));
+  const userDocs = new Map<string, DocumentSnapshot>();
+  const ids = Array.from(involved);
+  for (let i = 0; i < ids.length; i += 100) {
+    const docs = await db.getAll(...ids.slice(i, i + 100).map((id) => db.doc(`users/${id}`)));
+    docs.forEach((d) => {
+      if (!d.exists) return;
+      usersById.set(d.id, d.data() as Record<string, unknown>);
+      userDocs.set(d.id, d);
+    });
+  }
   const who = (uid: string): { fromName: string; fromUsername: string } => {
     const u = usersById.get(uid);
     return { fromName: (u?.name as string) ?? 'Someone', fromUsername: (u?.username as string) ?? 'unknown' };
@@ -59,33 +105,26 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   let sent = 0;
   let failed = 0;
 
-  for (const userDoc of usersSnapshot.docs) {
-    const uid = userDoc.id;
-    const data = userDoc.data();
+  for (const uid of candidates) {
+    const userDoc = userDocs.get(uid);
+    if (!userDoc) continue;
+    const data = usersById.get(uid) ?? {};
     if (data.emailActivity === 'off') continue;
 
     const lastSent = (data.activityEmailedAt as Timestamp | undefined)?.toMillis?.() ?? 0;
     if (now - lastSent < MIN_GAP_MS) continue;
     const since = Math.max(lastSent, now - LOOKBACK_MS);
 
-    const notifSnapshot = await db
-      .collection(`users/${uid}/notifications`)
-      .where('createdAt', '>', Timestamp.fromMillis(since))
-      .orderBy('createdAt', 'desc')
-      .limit(50)
-      .get();
+    const notifs = (notifsByUser.get(uid) ?? [])
+      .filter((n) => n.createdAt && n.createdAt.toMillis() > since)
+      .sort((a, b) => b.createdAt.toMillis() - a.createdAt.toMillis())
+      .slice(0, 50)
+      .filter((n) => !n.read && n.createdAt.toMillis() < now - QUIET_MS && n.fromUserId !== uid);
 
-    const notifs = notifSnapshot.docs
-      .map((d) => d.data() as Notif)
-      .filter((n) => !n.read && n.createdAt && n.createdAt.toMillis() < now - QUIET_MS && n.fromUserId !== uid);
-
-    const convSnapshot = await db.collection('conversations').where('participants', 'array-contains', uid).get();
-    const convs = convSnapshot.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Conv) }))
-      .filter((c) => {
-        const t = c.updatedAt?.toMillis?.() ?? 0;
-        return (c.unread?.[uid] ?? 0) > 0 && c.lastMessage && c.lastMessage.from !== uid && t > since && t < now - MESSAGE_QUIET_MS;
-      });
+    const convs = (convsByUser.get(uid) ?? []).filter((c) => {
+      const t = c.updatedAt?.toMillis?.() ?? 0;
+      return (c.unread?.[uid] ?? 0) > 0 && c.lastMessage && c.lastMessage.from !== uid && t > since && t < now - MESSAGE_QUIET_MS;
+    });
 
     if (!notifs.length && !convs.length) continue;
 

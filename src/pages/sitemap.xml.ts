@@ -1,3 +1,4 @@
+import { memo } from '@lib/server/memo-cache';
 import type { GetServerSideProps } from 'next';
 
 const siteURL = process.env.NEXT_PUBLIC_URL ?? 'https://thealternative.social';
@@ -42,13 +43,9 @@ ${urls}
 </urlset>`;
 }
 
-export const getServerSideProps: GetServerSideProps = async ({ res }) => {
-  res.setHeader('Content-Type', 'text/xml');
-  res.setHeader(
-    'Cache-Control',
-    'public, s-maxage=3600, stale-while-revalidate=86400'
-  );
+const SITEMAP_TTL_MS = 60 * 60 * 1000;
 
+async function buildSitemap(): Promise<string> {
   const entries: Entry[] = [
     { loc: `${siteURL}/`, priority: '1.0' },
     { loc: `${siteURL}/trends`, priority: '0.5' },
@@ -131,7 +128,20 @@ export const getServerSideProps: GetServerSideProps = async ({ res }) => {
     // a partial sitemap beats a 500 — the static entries still ship
   }
 
-  res.write(renderSitemap(entries));
+  return renderSitemap(entries);
+}
+
+export const getServerSideProps: GetServerSideProps = async ({ res }) => {
+  res.setHeader('Content-Type', 'text/xml');
+  res.setHeader(
+    'Cache-Control',
+    'public, s-maxage=3600, stale-while-revalidate=86400'
+  );
+
+  // built at most once an hour: every crawl used to read every user, post and group
+  const xml = await memo('sitemap', SITEMAP_TTL_MS, buildSitemap);
+
+  res.write(xml);
   res.end();
 
   return { props: {} };
